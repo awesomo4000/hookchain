@@ -1,5 +1,3 @@
-#pragma once
-
 #include "hook.h"
 
 #include <Windows.h>
@@ -20,18 +18,31 @@ extern VOID SetAddr(PVOID* pAddr);
 extern VOID ExecAddr(_In_ HANDLE hProcess, _In_ LPCSTR imageName, _In_ BOOLEAN force);
 extern VOID SetFunctions(PVOID* pInternetOpenA, PVOID* pInternetConnectA, PVOID* pHttpOpenRequestA, PVOID* pInternetSetOptionA, PVOID* pHttpSendRequestA, PVOID* pInternetReadFile, PVOID* pNtAllocateVirtualMemory);
 
+extern NTSTATUS NtAllocateVirtualMemoryStub(HANDLE, PVOID*, ULONG_PTR, PSIZE_T, ULONG, ULONG);
+extern NTSTATUS NtOpenProcessStub(PHANDLE, ACCESS_MASK, POBJECT_ATTRIBUTES, PCLIENT_ID);
+extern NTSTATUS NtProtectVirtualMemoryStub(HANDLE, PVOID*, PULONG, ULONG, PULONG);
+extern NTSTATUS NtReadVirtualMemoryStub(HANDLE, PVOID, PVOID, ULONG, PULONG);
+extern NTSTATUS NtWriteVirtualMemoryStub(HANDLE, PVOID, PVOID, ULONG, PULONG);
+extern NTSTATUS NtQueryVirtualMemoryStub(HANDLE, PVOID, int, PVOID, ULONG, PULONG);
 
-extern NtAllocateVirtualMemoryStub();
-extern NtOpenProcessStub();
-extern NtProtectVirtualMemoryStub();
-extern NtReadVirtualMemoryStub();
-extern NtWriteVirtualMemoryStub();
-extern NtQueryVirtualMemoryStub();
+extern LONG RtlCompareStringStub();
+extern BOOLEAN RtlEqualStringStub();
 
-extern RtlCompareStringStub();
-extern RtlEqualStringStub();
+// Forward declarations
+static BOOL FillSyscallTable(VOID);
+static VOID FillStatic(VOID);
 
 static PTEB RtlGetThreadEnvironmentBlock(VOID);
+
+// GNU/Clang implementation of RtlProcessHeap (MSVC uses macro with intrinsic)
+#if !defined(_MSC_VER)
+#undef RtlProcessHeap
+PVOID RtlProcessHeap(VOID) {
+    PTEB teb;
+    __asm__ volatile ("mov %%gs:0x30, %0" : "=r" (teb));
+    return teb->ProcessEnvironmentBlock->ProcessHeap;
+}
+#endif
 
 EXTERN_C void PrintCall(unsigned long idx, unsigned long caller, unsigned long stack_addr)
 {
@@ -92,7 +103,7 @@ BOOL InitApi(VOID)
         {
             char c = (char)*(((PBYTE)names[ib]) + i);
             if ((c >= 0x30 && c <= 0x39) || (c >= 0x41 && c <= 0x5A) || (c >= 0x61 && c <= 0x7a) || c == 0x5f) {
-                ((char)*((char*)((PBYTE)lpNameAddr + i2++))) = (char)*(((PBYTE)names[ib]) + i);
+                *((char*)((PBYTE)lpNameAddr + i2++)) = (char)*(((PBYTE)names[ib]) + i);
             }
         }
         ExecAddr(Local(), lName, TRUE);
@@ -177,7 +188,7 @@ static BOOL FillSyscallTable(VOID)
 
     pImageNtHeaders2 = ((PIMAGE_NT_HEADERS)((PBYTE)pRealBase + ((PIMAGE_DOS_HEADER)pRealBase)->e_lfanew));
     if (pImageNtHeaders2->Signature == IMAGE_NT_SIGNATURE && pImageNtHeaders2->OptionalHeader.DataDirectory[0].Size > 0) {
-        pImageExportDirectory2 = (PBYTE)pRealBase + pImageNtHeaders2->OptionalHeader.DataDirectory[0].VirtualAddress;
+        pImageExportDirectory2 = (PIMAGE_EXPORT_DIRECTORY)((PBYTE)pRealBase + pImageNtHeaders2->OptionalHeader.DataDirectory[0].VirtualAddress);
         pdwFunctions2 = (PDWORD)((PBYTE)pRealBase + pImageExportDirectory2->AddressOfFunctions);
         pwNameOrdinals2 = (PWORD)((PBYTE)pRealBase + pImageExportDirectory2->AddressOfNameOrdinals);
     }
@@ -231,7 +242,7 @@ procdll:
 
     pdwFunctions = RVA2OFFSET(PDWORD, pBase, lpLocalAddress, va, pImageExportDirectory->AddressOfFunctions);
     pdwNames = RVA2OFFSET(PDWORD, pBase, lpLocalAddress, va, pImageExportDirectory->AddressOfNames);
-    pwNameOrdinals = RVA2OFFSET(PDWORD, pBase, lpLocalAddress, va, pImageExportDirectory->AddressOfNameOrdinals);
+    pwNameOrdinals = RVA2OFFSET(PWORD, pBase, lpLocalAddress, va, pImageExportDirectory->AddressOfNameOrdinals);
 
     PSYSCALL_INFO Entries = SyscallList.Entries;
 
@@ -243,12 +254,12 @@ procdll:
     printf("[>] Hooked Ntdll Syscall List:\n");
 #endif
 
-    USHORT nameBase[2] = { 'tN', 'wZ' };
+    USHORT nameBase[2] = { 0x744E, 0x775A }; // 'Nt', 'Zw' in little-endian
     for (WORD ib = 0; ib < sizeof(nameBase); ib++) {
         for (WORD i = 0; i < pImageExportDirectory->NumberOfNames; i++) {
 
             force = FALSE;
-            pcName = RVA2OFFSET(PDWORD, pBase, lpLocalAddress, va, pdwNames[i]);
+            pcName = RVA2OFFSET(PCHAR, pBase, lpLocalAddress, va, pdwNames[i]);
             pAddress = (PBYTE)pBase + pdwFunctions[pwNameOrdinals[i]];
 
             if (pImageExportDirectory2 != NULL && (DWORD64)pBase != (DWORD64)pRealBase && pImageExportDirectory->NumberOfNames == pImageExportDirectory2->NumberOfNames) {
@@ -327,7 +338,7 @@ procdll:
 #ifdef DEBUG
             if (Entries[idx].bIsHooked)
             {
-                printf("  |--> Entries[%03lu] SSN = 0x%04X, Address = 0x%p: %s\n", idx, dwSsn, pAddress, pcName);
+                printf("  |--> Entries[%03lu] SSN = 0x%04llX, Address = 0x%p: %s\n", idx, dwSsn, pAddress, pcName);
             }
 #endif
 
@@ -375,14 +386,14 @@ procdll:
 
     if (SyscallList.Count > 0) {
 
-        SetAddr(&UnhookAll);
+        SetAddr((PVOID*)&UnhookAll);
 
     }
 
     return SyscallList.Count > 0;
 }
 
-BOOL FillStatic()
+static VOID FillStatic(VOID)
 {
     /*
     GetProcAddress 0x7E5C872C2386C38E
@@ -414,8 +425,6 @@ BOOL FillStatic()
 
         HookList.Count = 6;
     }
-
-    return TRUE;
 }
 
 BOOL ProcAllByAddr(_In_ LPCSTR imageBaseName, _In_ PVOID imageBase, _In_opt_ HANDLE hProcess)
@@ -468,7 +477,7 @@ BOOL ProcAllByAddr(_In_ LPCSTR imageBaseName, _In_ PVOID imageBase, _In_opt_ HAN
     DWORD minRVA = 0xffffffff;
     DWORD maxRVA = 0;
     PIMAGE_IMPORT_DESCRIPTOR tmp1 = (PIMAGE_IMPORT_DESCRIPTOR)(va);
-    while (tmp1->Name != NULL)
+    while (tmp1->Name != 0)
     {
         if (tmp1->Name > maxRVA)
             maxRVA = tmp1->Name;
@@ -504,12 +513,12 @@ BOOL ProcAllByAddr(_In_ LPCSTR imageBaseName, _In_ PVOID imageBase, _In_opt_ HAN
         return FALSE;
     }
 
-    
-    while (pImportDescriptor->Name != NULL)
-    {
-        libraryName = RVA2OFFSET(LPCSTR, imageBase, lpNames, vaNames, (LPCSTR)pImportDescriptor->Name);
 
-        library = HGetModuleHandleA(libraryName, TRUE);
+    while (pImportDescriptor->Name != 0)
+    {
+        libraryName = RVA2OFFSET(LPCSTR, imageBase, lpNames, vaNames, pImportDescriptor->Name);
+
+        library = (HMODULE)HGetModuleHandleA(libraryName, TRUE);
 
         if (library == NULL) {
 #ifdef DEBUG
@@ -523,7 +532,7 @@ BOOL ProcAllByAddr(_In_ LPCSTR imageBaseName, _In_ PVOID imageBase, _In_opt_ HAN
             maxRVA = 0;
             PIMAGE_THUNK_DATA tmp2 = (PIMAGE_THUNK_DATA)((DWORD_PTR)imageBase + pImportDescriptor->OriginalFirstThunk);
             PIMAGE_THUNK_DATA tmp3 = (PIMAGE_THUNK_DATA)((DWORD_PTR)imageBase + pImportDescriptor->FirstThunk);
-            while (tmp2->u1.AddressOfData != NULL)
+            while (tmp2->u1.AddressOfData != 0)
             {
                 if (tmp2->u1.AddressOfData > maxRVA)
                     maxRVA = tmp2->u1.AddressOfData;
@@ -557,7 +566,7 @@ BOOL ProcAllByAddr(_In_ LPCSTR imageBaseName, _In_ PVOID imageBase, _In_opt_ HAN
                 originalFirstThunk = RVA2OFFSET(PIMAGE_THUNK_DATA, imageBase, lpThunk, vaFuncs, pImportDescriptor->OriginalFirstThunk);
                 firstThunk = RVA2OFFSET(PIMAGE_THUNK_DATA, imageBase, lpThunk, vaFuncs, pImportDescriptor->FirstThunk);
 
-                while ((originalFirstThunk->u1.AddressOfData != NULL) && ((originalFirstThunk->u1.AddressOfData & 0xffffffffffff) >= 0x1000))
+                while ((originalFirstThunk->u1.AddressOfData != 0) && ((originalFirstThunk->u1.AddressOfData & 0xffffffffffff) >= 0x1000))
                 {
                     functionName = RVA2OFFSET(PIMAGE_IMPORT_BY_NAME, imageBase, lpThunk, vaFuncs, originalFirstThunk->u1.AddressOfData);
 
@@ -615,7 +624,7 @@ BOOL ProcAllByAddr(_In_ LPCSTR imageBaseName, _In_ PVOID imageBase, _In_opt_ HAN
                         DWORD oldProtect = 0;
                         PVOID lpAddress;
                         PVOID fncAddress;
-                        SIZE_T sDataSize = 8;
+                        ULONG sDataSize = 8;
 
                         PIMAGE_THUNK_DATA pRealThunk = (PIMAGE_THUNK_DATA)((DWORD_PTR)imageBase + OFFSET2RVA(imageBase, lpThunk, vaFuncs, firstThunk));
 
@@ -631,9 +640,9 @@ BOOL ProcAllByAddr(_In_ LPCSTR imageBaseName, _In_ PVOID imageBase, _In_opt_ HAN
                             hCount++;
 #ifdef DEBUG
                             if (ssn != -1)
-                                printf("  |--> Implant %s %s->%s 0x%p SSN 0x%02X\n", imageName, libraryName, functionName->Name, pRealThunk->u1.Function, ssn);
+                                printf("  |--> Implant %s %s->%s 0x%llX SSN 0x%02lX\n", imageName, libraryName, functionName->Name, pRealThunk->u1.Function, ssn);
                             else
-                                printf("  |--> Implant %s %s->%s 0x%p\n", imageName, libraryName, functionName->Name, pRealThunk->u1.Function);
+                                printf("  |--> Implant %s %s->%s 0x%llX\n", imageName, libraryName, functionName->Name, pRealThunk->u1.Function);
 #endif
                         }
                     }
@@ -670,7 +679,7 @@ BOOL UnhookAll(_In_ HANDLE hProcess, _In_ LPCSTR imageName, _In_ BOOLEAN force)
             printf("[-] UnhookAll(%s): %s\n", imageName, "Module handle not found!");
         }
         else {
-            printf("[-] UnhookAll(%s): %u\n", imageName, GetLastError());
+            printf("[-] UnhookAll(%s): %lu\n", imageName, GetLastError());
         }
 #endif
         return FALSE;
@@ -788,7 +797,7 @@ FARPROC HGetProcAddress(FARPROC imageBase, LPCSTR procName, _In_opt_ DWORD64 pro
 
     PDWORD pdwFunctions = RVA2OFFSET(PDWORD, imageBase, lpLocalAddress, va, pImageExportDirectory->AddressOfFunctions);
     PDWORD pdwNames = RVA2OFFSET(PDWORD, imageBase, lpLocalAddress, va, pImageExportDirectory->AddressOfNames);
-    PWORD pwNameOrdinals = RVA2OFFSET(PDWORD, imageBase, lpLocalAddress, va, pImageExportDirectory->AddressOfNameOrdinals);
+    PWORD pwNameOrdinals = RVA2OFFSET(PWORD, imageBase, lpLocalAddress, va, pImageExportDirectory->AddressOfNameOrdinals);
 
     LPCSTR pcName = NULL;
     PVOID pAddress = NULL;
@@ -915,17 +924,17 @@ BOOL HVirtualProtectEx(_In_ HANDLE ProcessHandle, _Inout_ PVOID* BaseAddress, _I
     return (NtProtectVirtualMemoryStub(ProcessHandle, BaseAddress, NumberOfBytesToProtect, NewAccessProtection, OldAccessProtection) == 0);
 }
 
-SIZE_T HVirtualQuery(_In_ PVOID* lpAddress, _Out_ PVOID lpBuffer, _In_ ULONG dwLength)
+SIZE_T HVirtualQuery(_In_ PVOID lpAddress, _Out_ PVOID lpBuffer, _In_ ULONG dwLength)
 {
     return HVirtualQueryEx((HANDLE)-1, lpAddress, lpBuffer, dwLength);
 }
 
-SIZE_T HVirtualQueryEx(_In_ HANDLE hProcess, _In_ PVOID* lpAddress, _Out_ PVOID lpBuffer, _In_ ULONG dwLength)
+SIZE_T HVirtualQueryEx(_In_ HANDLE hProcess, _In_ PVOID lpAddress, _Out_ PVOID lpBuffer, _In_ ULONG dwLength)
 {
-    SIZE_T ResultLength = 0;
+    ULONG ResultLength = 0;
     NtQueryVirtualMemoryStub(hProcess, lpAddress, MemoryBasicInformation, lpBuffer, dwLength, &ResultLength);
-    printf("VirtualQuery %d %d\n", dwLength, ResultLength);
-    return ResultLength;
+    printf("VirtualQuery %lu %lu\n", dwLength, ResultLength);
+    return (SIZE_T)ResultLength;
 }
 
 PVOID RtlAllocateHeapStub(_In_ PVOID  HeapHandle, _In_ ULONG  Flags, _In_ SIZE_T Size) {
@@ -946,7 +955,7 @@ DWORD64 djb2(PBYTE str)
     DWORD64 dwHash = 0x7734773477347734;
     INT c;
 
-    while (c = (INT)((char)*str++))
+    while ((c = (INT)((char)*str++)))
         dwHash = ((dwHash << 0x5) + dwHash) + c;
 
     return dwHash;
@@ -971,7 +980,7 @@ BOOL GetBaseAddresses(VOID)
     pCurrentPeb = NtCurrentPeb();
 
     if (!pCurrentPeb || pCurrentPeb->OSMajorVersion != 0x0a)
-        return NULL;
+        return FALSE;
 
     // get the processes loaded modules. ref: http://msdn.microsoft.com/en-us/library/aa813708(VS.85).aspx
     uiBaseAddress = (ULONG_PTR)pCurrentPeb->LoaderData;
@@ -1038,7 +1047,7 @@ BOOL GetBaseAddresses(VOID)
     }
 
     if (!kernelbaseBase)
-        kernelbaseBase = LoadLibraryA("kernelbase");
+        kernelbaseBase = (FARPROC)LoadLibraryA("kernelbase");
 
     if (ntdllBase && kernel32Base && kernelbaseBase)
         return TRUE;
@@ -1072,7 +1081,7 @@ PVOID GetClearNtdll(VOID)
     pCurrentPeb = NtCurrentPeb();
 
     if (!pCurrentPeb || pCurrentPeb->OSMajorVersion != 0x0a)
-        return NULL;
+        return FALSE;
 
     // get the processes loaded modules. ref: http://msdn.microsoft.com/en-us/library/aa813708(VS.85).aspx
     uiBaseAddress = (ULONG_PTR)pCurrentPeb->LoaderData;
@@ -1083,7 +1092,7 @@ PVOID GetClearNtdll(VOID)
     {
 
         pLdrDataEntry = CONTAINING_RECORD(pEntry, LDR_DATA_TABLE_ENTRY, InMemoryOrderLinks);
-        PWCHAR pcName = pLdrDataEntry->BaseDllName.Buffer;
+        PWCHAR pwModuleName = pLdrDataEntry->BaseDllName.Buffer;
         //DWORD64 dwHash = djb2((PBYTE)pLdrDataEntry->BaseDllName.Buffer);
 
         pBase = pLdrDataEntry->DllBase;
@@ -1112,7 +1121,7 @@ PVOID GetClearNtdll(VOID)
             pcName = (PCHAR)((PBYTE)pBase + pdwNames[i]);
 
             // Is this a system call?
-            if ((*(USHORT*)pcName != 'tN'))
+            if ((*(USHORT*)pcName != 0x744E)) // 'Nt' in little-endian
                 continue;
 
             cnt++;
